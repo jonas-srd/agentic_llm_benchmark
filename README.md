@@ -38,6 +38,26 @@ Seitenzeiten werden ab Einwilligung alle zehn Sekunden sowie bei Sichtbarkeitswe
 
 ## Lokal starten
 
+### Zusätzliche Doctor-Variante für den Offline-Benchmark
+
+Der Benchmark akzeptiert `--doctor=icd` für den ICD-11-Doctor und `--doctor=baseline` für den bestehenden V10-Doctor (Standard). Beide verwenden denselben Fallexport, Patienten-Agenten, Judge und drei Fragerunden. Der ICD-Doctor darf offen oder geschlossen fragen. Der Prompt verlangt maximal 10 Wörter je Frage. Ab Wort 16 kürzt der Benchmark den Text vor der Übergabe an den Patienten. Jede Variante schreibt in eine eigene Ergebnisdatenbank. `prepare` richtet die Läufe ein, `pilot` führt einen Interviewlauf pro ausgewähltem Modell aus, `run` bearbeitet die restlichen Läufe.
+
+Einmalig den englischen WHO-Katalog für ICD-11 MMS 2026-01 vorbereiten. Das Skript lädt das festgelegte Archiv und prüft seine SHA-256-Prüfsumme. Ein bereits heruntergeladenes WHO-ZIP kann als Argument übergeben werden. Alle Befehle laufen vom Projektstamm aus.
+
+```powershell
+python scripts/prepare-icd11.py
+node --env-file=.env --import tsx scripts/doctor-benchmark.mjs INPUT.sqlite ICD.sqlite prepare all --doctor=icd
+node --env-file=.env --import tsx scripts/doctor-benchmark.mjs INPUT.sqlite ICD.sqlite pilot all --doctor=icd
+```
+
+In `llm_icd_snapshots` bezeichnet `after_answer=0` die Ausgangsliste, 1–3 die Aktualisierung nach der jeweiligen Patientenantwort. Der Lookup bevorzugt einen eindeutigen exakten WHO-Titel und prüft sonst den angegebenen Code. Er speichert WHO-Titel und Kapitel. Kandidaten ohne Treffer bleiben mit leerem Kapitel erhalten. Die semantische Übereinstimmung eines gültigen Codes mit der frei formulierten Diagnose und die klinische Begründung eines Ausschlusses können anhand dieser Angaben und der aufgezeichneten Befunde geprüft werden.
+
+`llm_icd_round_results` zählt Kandidaten, zugeordnete und geschlossene Kapitel je Runde. Die Felder `reference_listed_by_name` und `reference_retained_by_name` vergleichen Kandidatennamen mit der Referenzdiagnose und den hinterlegten Alternativen nach Entfernung äußerer Leerzeichen und ohne Beachtung der Großschreibung. Weitere Synonyme erfordern eine inhaltliche Zuordnung. Der bestehende Judge bewertet die finale Einzeldiagnose. Das Audit rekonstruiert aus den gespeicherten Modellantworten auch die vier ICD-Zustände.
+
+Für ICD-Formatfehler zeigt `node --import tsx scripts/inspect-icd-format.mjs ICD.sqlite` pro betroffener Antwort, ob sie mit dem gespeicherten Gesprächsstand weiterverarbeitet werden kann. Der Modus `repair-format` verwendet dieselben Argumente wie `run` und setzt ausschließlich solche Interviews fort. Die ursprüngliche Rohantwort bleibt in `llm_calls`, der erste Fehler mit Rundennummer (Aufrufsequenz) in `llm_icd_format_recoveries`. Der Parser ignoriert ergänzende Kapitelangaben, übernimmt eine eindeutige JSON-Hülle namens `payload` und akzeptiert äußerlich zitierte wörtliche Belege. Fehlende Fragen und unbelegte Statusänderungen bleiben Fehler.
+
+### Lokale Entwicklungsumgebung
+
 Voraussetzung: Node.js 24 oder neuer.
 
 ```powershell

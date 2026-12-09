@@ -111,3 +111,27 @@ test("OpenRouter never retries or returns raw error content", async () => {
   await assert.rejects(p.complete("not-allowed", []), /model_not_allowed/);
   assert.equal(calls, 1);
 });
+
+test("preserves safe diagnostics and recognizes embedded access errors", async () => {
+  for (const status of [200, 403]) {
+    const p = new OpenRouter(settings, async () =>
+      Response.json(
+        {
+          error: {
+            code: 403,
+            message: "private input",
+            metadata: {
+              error_type: "content_policy_violation",
+              raw: "private body",
+            },
+          },
+        },
+        { status, headers: { "x-request-id": "req-123" } },
+      ),
+    );
+    await assert.rejects(p.complete(MODEL_IDS[0], []), {
+      message: "openrouter_http_403",
+      diagnostic: { reason: "content_policy_violation", requestId: "req-123" },
+    });
+  }
+});

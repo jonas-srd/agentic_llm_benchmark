@@ -1,18 +1,23 @@
-// node --env-file=.env --import tsx scripts/doctor-benchmark.mjs INPUT.sqlite OUTPUT.sqlite [prepare|pilot|run|repair|verify] [all|comma-separated-model-ids] [ablation-manifest.json]
+// node --env-file=.env --import tsx scripts/doctor-benchmark.mjs INPUT.sqlite OUTPUT.sqlite [prepare|pilot|run|repair|verify] [all|comma-separated-model-ids] [ablation-manifest.json] [--doctor=icd]
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, readFileSync, constants } from "node:fs";
 import { resolve } from "node:path";
+import { inspectIcdFormat } from "./inspect-icd-format.mjs";
 import { DatabaseSync } from "node:sqlite";
 import {
   runSimulation,
-  PROMPT_VERSION,
-  DOCTOR,
-  DOCTOR_TURN_INSTRUCTIONS,
+  PROMPT_VERSION as DEFAULT_DOCTOR_VERSION,
+  getDoctorPrompt,
   DOCTOR_PROMPT_QUESTION_WORDS,
   MAX_DOCTOR_QUESTION_WORDS,
   parseDoctorQuestion,
 } from "../apps/backend/src/domain/agents.ts";
+import {
+  ICD_PROMPT,
+  ICD_RELEASE,
+  loadIcdCatalogue,
+} from "../apps/backend/src/domain/icd-doctor.ts";
 import {
   patientRecord,
   planFactAblation,
@@ -42,8 +47,23 @@ const defaultModels = [
   "mistralai/mistral-large-4-0",
   "moonshotai/kimi-k3.1-pro",
 ];
-const [input, output, mode = "run", selectedModels, ablationPath] =
-  process.argv.slice(2);
+const args = process.argv.slice(2);
+const flags = args.filter((arg) => arg.startsWith("--"));
+assert(
+  flags.length <= 1 &&
+    flags.every((arg) => ["--doctor=icd", "--doctor=baseline"].includes(arg)),
+  "Choose --doctor=baseline or --doctor=icd",
+);
+const useIcd = flags.includes("--doctor=icd");
+const {
+  version: PROMPT_VERSION,
+  systemPrompt: DOCTOR,
+  turnInstructions: DOCTOR_TURN_INSTRUCTIONS,
+} = getDoctorPrompt(useIcd ? ICD_PROMPT.version : DEFAULT_DOCTOR_VERSION);
+const [input, output, mode = "run", selectedModels, ablationPath] = args.filter(
+  (arg) => !arg.startsWith("--"),
+);
+if (useIcd) loadIcdCatalogue();
 const models =
   selectedModels && selectedModels !== "all"
     ? selectedModels.split(",")
@@ -68,7 +88,9 @@ assert(
 );
 const replicates = [1, 2, 3];
 const doctorTokenLimit = 32768;
-const concurrency = Number(process.env.DOCTOR_BENCHMARK_CONCURRENCY ?? 96);
+const concurrency = Number(
+  process.env.DOCTOR_BENCHMARK_CONCURRENCY ?? (useIcd ? 8 : 96),
+);
 assert(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 96);
 const doctorSampling = (model) => ({
   reasoning: {
@@ -84,8 +106,24 @@ assert(
   input &&
     output &&
     resolve(input) !== resolve(output) &&
-    ["prepare", "run", "pilot", "repair", "verify"].includes(mode),
+    [
+      "prepare",
+      "run",
+      "pilot",
+      "repair",
+      "repair-access",
+      "repair-format",
+      "verify",
+    ].includes(mode),
   "Supply separate input and output databases and a known operation",
+);
+assert(
+  mode !== "repair-access" || (useIcd && existsSync(output)),
+  "Access recovery requires an existing ICD output",
+);
+assert(
+  mode !== "repair-format" || (useIcd && existsSync(output)),
+  "Format recovery needs an existing ICD output",
 );
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const seconds = () => Date.now() / 1000;
@@ -115,6 +153,18 @@ const media = {
 const inputHash = sha(readFileSync(input));
 if (!existsSync(output)) copyFileSync(input, output, constants.COPYFILE_EXCL);
 const db = new DatabaseSync(output);
+if (
+  db
+    .prepare(
+      "select 1 from sqlite_master where type='table' and name='retired_benchmark_output'",
+    )
+    .get()
+) {
+  db.close();
+  throw new Error(
+    "This benchmark output has been cleared and retired. Select a fresh output database.",
+  );
+}
 if (db.prepare("select 1 from sqlite_master where name='llm_runs'").get())
   assert(
     db
@@ -195,10 +245,40 @@ try {
   meta("patient_model", SUPPORT_MODEL);
   meta("judge_model", SUPPORT_MODEL);
   meta("doctor_prompt_version", PROMPT_VERSION);
-  meta("doctor_question_style", "closed_ended_only");
+  if (useIcd) {
+    meta("icd11_mms_release", ICD_RELEASE);
+    db.exec(`CREATE TABLE IF NOT EXISTS llm_icd_snapshots(
+      run_id INTEGER NOT NULL REFERENCES llm_runs, after_answer INTEGER NOT NULL CHECK(after_answer BETWEEN 0 AND 3),
+      candidates_json TEXT NOT NULL, branches_json TEXT NOT NULL, PRIMARY KEY(run_id,after_answer));
+    CREATE VIEW IF NOT EXISTS llm_icd_round_results AS
+    WITH reference_names AS (
+      SELECT l.run_id, lower(trim(h.reference_diagnosis)) AS name
+      FROM llm_case_links l JOIN case_attempts h USING(case_attempt_id)
+      UNION
+      SELECT l.run_id, lower(trim(a.value)) AS name
+      FROM llm_case_links l JOIN case_attempts h USING(case_attempt_id), json_each(h.accepted_alternatives_json) a
+    )
+    SELECT r.run_id, r.case_id, r.doctor_model, r.replicate, r.status, r.judge_verdict, s.after_answer,
+      json_array_length(s.candidates_json) AS candidates,
+      (SELECT count(*) FROM json_each(s.candidates_json) c WHERE json_extract(c.value,'$.chapter') IS NULL) AS unmapped_candidates,
+      json_array_length(s.branches_json) AS chapters,
+      (SELECT count(*) FROM json_each(s.branches_json) b WHERE json_extract(b.value,'$.closed') = 1) AS closed_chapters,
+      EXISTS (SELECT 1 FROM json_each(s.candidates_json) c JOIN reference_names n
+        ON n.run_id=s.run_id AND n.name=lower(trim(json_extract(c.value,'$.diagnosis')))) AS reference_listed_by_name,
+      EXISTS (SELECT 1 FROM json_each(s.candidates_json) c JOIN reference_names n
+        ON n.run_id=s.run_id AND n.name=lower(trim(json_extract(c.value,'$.diagnosis')))
+        WHERE json_extract(c.value,'$.status')<>'excluded') AS reference_retained_by_name
+    FROM llm_icd_snapshots s JOIN llm_runs r USING(run_id)`);
+  }
+  meta(
+    "doctor_question_style",
+    useIcd ? "open_or_closed" : "closed_ended_only",
+  );
   meta(
     "doctor_question_style_policy",
-    "The system prompt and all three question-turn instructions require closed-ended questions: yes/no or a choice between explicitly stated alternatives. Requests for descriptions, explanations or narratives are prohibited; leading questions must be avoided. Question style is not automatically classified, rewritten or retried.",
+    useIcd
+      ? "Ask a non-leading open-ended or closed-ended question that best distinguishes the remaining diagnostic candidates."
+      : "The system prompt and all three question-turn instructions require closed-ended questions: yes/no or a choice between explicitly stated alternatives. Requests for descriptions, explanations or narratives are prohibited; leading questions must be avoided. Question style is not automatically classified, rewritten or retried.",
   );
   meta("doctor_prompt_question_words", String(DOCTOR_PROMPT_QUESTION_WORDS));
   meta("doctor_max_question_words", String(MAX_DOCTOR_QUESTION_WORDS));
@@ -440,8 +520,24 @@ const doctors = new Map(
 );
 const badConfig = new Set();
 let accountError = null;
+const queuePaused = Symbol("queue paused");
+db.exec(`CREATE TABLE IF NOT EXISTS llm_provider_diagnostics(
+  run_id INTEGER NOT NULL REFERENCES llm_runs, sequence INTEGER NOT NULL,
+  failed_at_unix REAL NOT NULL, model TEXT NOT NULL, role TEXT NOT NULL,
+  problem TEXT NOT NULL, reason TEXT NOT NULL, request_id TEXT,
+  PRIMARY KEY(run_id,failed_at_unix))`);
 let networkResumeAt = 0;
 const picked = new Set();
+const recovery =
+  mode === "repair-format"
+    ? inspectIcdFormat(db).filter((row) => row.eligible)
+    : undefined;
+if (recovery) {
+  db.exec(`CREATE TABLE IF NOT EXISTS llm_icd_format_recoveries(
+    run_id INTEGER NOT NULL REFERENCES llm_runs, sequence INTEGER NOT NULL,
+    original_error TEXT NOT NULL, recovered_at_unix REAL NOT NULL, PRIMARY KEY(run_id,sequence))`);
+  console.log(JSON.stringify({ cached_turns_eligible: recovery.length }));
+}
 const counts = db.prepare(
   "select doctor_model,status,count(*) n from llm_runs group by doctor_model,status order by doctor_model,status",
 );
@@ -483,6 +579,7 @@ async function doRun(r) {
       const start = seconds();
       let reply;
       for (let attempt = 0; ; attempt++) {
+        if (accountError) throw queuePaused;
         try {
           reply = await adapter.complete(model, messages, json);
           break;
@@ -524,7 +621,7 @@ async function doRun(r) {
       async (who, reply) => {
         if (who === "doctor") {
           if (round < 3) {
-            question = parseDoctorQuestion(reply.content);
+            question = parseDoctorQuestion(reply.content, PROMPT_VERSION);
           }
         } else {
           const p = JSON.parse(reply.content);
@@ -543,6 +640,21 @@ async function doRun(r) {
       async () => {},
       r.patient_prompt_version,
       ablation ? retainedByCase.get(r.case_id) : undefined,
+      r.doctor_prompt_version,
+      useIcd
+        ? {
+            record(state) {
+              db.prepare(
+                "insert into llm_icd_snapshots values(?,?,?,?) on conflict(run_id,after_answer) do update set candidates_json=excluded.candidates_json,branches_json=excluded.branches_json",
+              ).run(
+                r.run_id,
+                state.after_answer,
+                JSON.stringify(state.candidates),
+                JSON.stringify(state.branches),
+              );
+            },
+          }
+        : undefined,
     );
     assert.equal(round, 3);
     const { diagnosis, confidence } = result.diagnoses[0];
@@ -563,6 +675,12 @@ async function doRun(r) {
       "update llm_runs set status='completed',judge_verdict=?,error=null,finished_at_unix=? where run_id=?",
     ).run(verdict.diagnoses[0].verdict, seconds(), r.run_id);
   } catch (e) {
+    if (e === queuePaused) {
+      db.prepare(
+        "update llm_runs set status='queued',error=null,finished_at_unix=null where run_id=?",
+      ).run(r.run_id);
+      return;
+    }
     const problem =
       e instanceof ProviderError
         ? e.message
@@ -576,30 +694,115 @@ async function doRun(r) {
       : role === "judge"
         ? "judge_error"
         : "invalid_output";
-    db.prepare(
-      "update llm_runs set status=?,error=?,finished_at_unix=? where run_id=?",
-    ).run(status, role + ": " + problem, seconds(), r.run_id);
+    const when = seconds();
+    const model = role === "doctor" ? r.doctor_model : SUPPORT_MODEL;
+    db.exec("begin immediate");
+    try {
+      if (e instanceof ProviderError) {
+        db.prepare(
+          "insert or ignore into llm_provider_errors values(?,?,?)",
+        ).run(r.run_id, when, role + ": " + problem);
+        if (e.diagnostic)
+          db.prepare(
+            "insert into llm_provider_diagnostics values(?,?,?,?,?,?,?,?)",
+          ).run(
+            r.run_id,
+            sequence - 1,
+            when,
+            model,
+            role,
+            problem,
+            e.diagnostic.reason,
+            e.diagnostic.requestId ?? null,
+          );
+      }
+      db.prepare(
+        "update llm_runs set status=?,error=?,finished_at_unix=? where run_id=?",
+      ).run(status, role + ": " + problem, when, r.run_id);
+      db.exec("commit");
+    } catch (writeError) {
+      db.exec("rollback");
+      throw writeError;
+    }
     console.warn(
-      JSON.stringify({ run: r.run_id, model: r.doctor_model, role, problem }),
+      JSON.stringify({
+        run: r.run_id,
+        model,
+        role,
+        problem,
+        ...(e instanceof ProviderError && e.diagnostic),
+      }),
     );
     // Stop claiming fresh interviews during a connection outage. Already failed
     // calls remain recorded for an explicit cached-response repair pass.
     if (problem === "openrouter_network_or_response_error")
       networkResumeAt = Math.max(networkResumeAt, seconds() + 30);
-    if (["openrouter_http_401", "openrouter_http_402"].includes(problem))
+    if (
+      ["openrouter_http_401", "openrouter_http_402"].includes(problem) ||
+      (useIcd &&
+        [
+          "openrouter_http_403",
+          "openrouter_network_or_response_error",
+        ].includes(problem))
+    )
       accountError = problem;
-    // Keep an individual forbidden request as a terminal failure. Other case requests
-    // may still be served by this model, so do not disable their queue for a 403.
     if (/^openrouter_http_(400|404)$/.test(problem)) {
       if (role === "doctor") badConfig.add(r.doctor_model);
       else accountError = problem;
     }
   }
 }
-async function worker() {
+async function worker(singleInterview = false) {
   while (!accountError) {
     if (seconds() < networkResumeAt) {
       await pause(Math.ceil((networkResumeAt - seconds()) * 1000));
+      continue;
+    }
+    if (recovery) {
+      const index = recovery.findIndex(
+        (candidate) => !badConfig.has(candidate.doctor_model),
+      );
+      if (index < 0) return;
+      const [candidate] = recovery.splice(index, 1);
+      db.exec("begin immediate");
+      let claimed;
+      try {
+        claimed = db
+          .prepare(
+            `update llm_runs set status='running',error=null,finished_at_unix=null
+          where run_id=? and status='invalid_output' and error=?
+            and (select max(sequence) from llm_calls where run_id=?)=?
+            and not exists(select 1 from llm_icd_format_recoveries where run_id=? and sequence=?)`,
+          )
+          .run(
+            candidate.run_id,
+            candidate.error,
+            candidate.run_id,
+            candidate.sequence,
+            candidate.run_id,
+            candidate.sequence,
+          ).changes;
+        if (claimed)
+          db.prepare(
+            "insert into llm_icd_format_recoveries values(?,?,?,?)",
+          ).run(
+            candidate.run_id,
+            candidate.sequence,
+            candidate.error,
+            seconds(),
+          );
+        db.exec("commit");
+      } catch (e) {
+        db.exec("rollback");
+        throw e;
+      }
+      if (claimed)
+        await doRun(
+          db
+            .prepare("select * from llm_runs where run_id=?")
+            .get(candidate.run_id),
+        );
+      if (claimed && singleInterview) return;
       continue;
     }
     const pending = db
@@ -619,21 +822,31 @@ async function worker() {
     if (!changed.changes) continue;
     picked.add(row.doctor_model);
     await doRun(row);
+    if (singleInterview) return;
   }
 }
 try {
-  if (mode === "repair") {
+  if (mode === "repair" || mode === "repair-access") {
     db.exec("begin immediate");
     try {
       // A cached successful call (including the diagnosis) is never repeated.
       // Only a returned provider failure can be retried; preserve every original error.
       const failures = db
         .prepare(
-          "select run_id,error,finished_at_unix from llm_runs where status='provider_error'",
+          `select r.run_id,r.error,r.finished_at_unix,d.reason from llm_runs r
+            left join llm_provider_diagnostics d on d.run_id=r.run_id and d.failed_at_unix=r.finished_at_unix
+            where r.status='provider_error'`,
         )
         .all();
       for (const failed of failures) {
+        const accessRetry =
+          mode === "repair-access" &&
+          /openrouter_http_(401|402|403)$/.test(failed.error) &&
+          !["content_policy_violation", "refusal", "guardrail"].includes(
+            failed.reason,
+          );
         if (
+          !accessRetry &&
           !/openrouter_(?:response_error|timeout|network_or_response_error|http_429|http_50[0234])$/.test(
             failed.error,
           )
@@ -643,7 +856,7 @@ try {
           "insert or ignore into llm_provider_errors values(?,?,?)",
         ).run(failed.run_id, failed.finished_at_unix, failed.error);
         db.prepare(
-          "update llm_runs set status='queued' where run_id=? and status='provider_error'",
+          "update llm_runs set status='queued',error=null,finished_at_unix=null where run_id=? and status='provider_error'",
         ).run(failed.run_id);
       }
       db.exec("commit");
@@ -653,14 +866,25 @@ try {
     }
   }
   if (!["verify", "prepare"].includes(mode)) {
+    if (useIcd && mode !== "pilot") await worker(true);
     await Promise.all(
       Array.from(
         { length: mode === "pilot" ? models.length : concurrency },
-        worker,
+        () => worker(),
       ),
     );
   }
   if (mode === "verify") {
+    if (useIcd)
+      assert.equal(
+        db
+          .prepare(
+            `select count(*) n from llm_runs r where status='completed' and
+      (select count(*) from llm_icd_snapshots s where s.run_id=r.run_id)<>4`,
+          )
+          .get().n,
+        0,
+      );
     assert.equal(
       db
         .prepare("select count(*) n from llm_runs where condition_id<>?")
@@ -755,7 +979,10 @@ try {
       .all()) {
       assert.equal(
         row.doctor_question,
-        parseDoctorQuestion(JSON.parse(row.response_json).content),
+        parseDoctorQuestion(
+          JSON.parse(row.response_json).content,
+          PROMPT_VERSION,
+        ),
       );
       assert(
         row.doctor_question.trim().split(/\s+/u).length <=

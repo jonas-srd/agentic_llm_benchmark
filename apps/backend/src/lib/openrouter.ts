@@ -17,7 +17,64 @@ export interface Reply {
 export interface Provider {
   complete(model: string, messages: Message[], json?: boolean): Promise<Reply>;
 }
-export class ProviderError extends Error {}
+type ProviderDiagnostic = { reason: string; requestId?: string };
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    readonly diagnostic?: ProviderDiagnostic,
+  ) {
+    super(message);
+  }
+}
+
+type ErrorEnvelope = {
+  code?: unknown;
+  message?: unknown;
+  metadata?: { error_type?: unknown };
+};
+export function responseError(
+  response: Response,
+  error?: ErrorEnvelope | null,
+): ProviderError {
+  const status = response.ok ? error?.code : response.status;
+  const problem =
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 400 &&
+    status <= 599
+      ? `openrouter_http_${status}`
+      : "openrouter_response_error";
+  // Error text and upstream metadata may echo a prompt or credentials.
+  const type = error?.metadata?.error_type;
+  const message = typeof error?.message === "string" ? error.message : "";
+  let reason = "unspecified";
+  if (type === "content_policy_violation" || type === "refusal") reason = type;
+  else if (/moderation|content policy|prompt injection/i.test(message))
+    reason = "content_policy_violation";
+  else if (/budget|credit|spend(?:ing)? limit|key limit/i.test(message))
+    reason = "budget";
+  else if (/guardrail/i.test(message)) reason = "guardrail";
+  else if (/region|geograph|country/i.test(message)) reason = "region";
+  else if (/disabled|suspended|banned/i.test(message))
+    reason = "access_disabled";
+  else if (
+    typeof type === "string" &&
+    /^(authentication|authorization|permission_denied|payment_required|rate_limit_exceeded|provider_unavailable|provider_overloaded|insufficient_credits|invalid_request|timeout|server|unmapped)$/.test(
+      type,
+    )
+  )
+    reason = type;
+  else if (
+    /permission|not authorized|unauthorized|access denied/i.test(message)
+  )
+    reason = "permission_denied";
+  const id =
+    response.headers.get("x-request-id") ?? response.headers.get("cf-ray");
+  return new ProviderError(problem, {
+    reason,
+    ...(id && /^[a-zA-Z0-9._:-]{1,128}$/.test(id) ? { requestId: id } : {}),
+  });
+}
 export class OpenRouter implements Provider {
   constructor(
     private settings: Settings,
@@ -71,10 +128,12 @@ export class OpenRouter implements Provider {
           }),
         },
       );
-      if (!response.ok)
-        throw new ProviderError(`openrouter_http_${response.status}`);
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw responseError(response, body?.error);
+      }
       const data = (await response.json()) as any;
-      if (data.error) throw new ProviderError("openrouter_response_error");
+      if (data.error) throw responseError(response, data.error);
       const choice = data.choices?.[0];
       if (
         typeof choice?.message?.content !== "string" ||

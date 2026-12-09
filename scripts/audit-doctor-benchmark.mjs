@@ -16,6 +16,7 @@ import {
   planFactAblation,
 } from "../apps/backend/src/domain/facts.ts";
 import { judgeDiagnoses } from "../apps/backend/src/domain/judge.ts";
+import { isIcdDoctor } from "../apps/backend/src/domain/icd-doctor.ts";
 const [input, reportPath, selectedIdsArgument] = process.argv.slice(2);
 assert(input, "Supply the current benchmark database to audit offline");
 const db = new DatabaseSync(input, { readOnly: true });
@@ -200,7 +201,7 @@ for (const r of selectedRuns.filter(r => r.status === "completed")) {
     provider,
     async (role, reply) => {
       if (role === "doctor" && round < 3) {
-        question = parseDoctorQuestion(reply.content);
+        question = parseDoctorQuestion(reply.content, PROMPT_VERSION);
         const raw = reply.content
           .trim()
           .replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1");
@@ -229,6 +230,12 @@ for (const r of selectedRuns.filter(r => r.status === "completed")) {
     r.patient_prompt_version,
     retainedIds,
     PROMPT_VERSION,
+    isIcdDoctor(PROMPT_VERSION) ? { record(state) {
+      const saved = db.prepare("select * from llm_icd_snapshots where run_id=? and after_answer=?").get(r.run_id, state.after_answer);
+      assert(saved, "Missing ICD snapshot");
+      assert.deepEqual(JSON.parse(saved.candidates_json), state.candidates);
+      assert.deepEqual(JSON.parse(saved.branches_json), state.branches);
+    }} : undefined,
   );
   assert.equal(result.diagnoses[0].diagnosis, r.diagnosis);
   assert.equal(result.diagnoses[0].confidence, r.confidence);
