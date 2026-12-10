@@ -89,7 +89,7 @@ assert(
     models.every((m) => allowedModels.has(m)),
   "Select supported, unique doctor models",
 );
-const replicates = [1, 2, 3];
+const replicates = [1];
 const doctorTokenLimit = 32768;
 const concurrency = Number(
   process.env.DOCTOR_BENCHMARK_CONCURRENCY ?? 8,
@@ -183,7 +183,7 @@ CREATE TABLE IF NOT EXISTS llm_case_fact_sets(condition_id TEXT REFERENCES llm_c
 CREATE TABLE IF NOT EXISTS llm_case_fact_masks(condition_id TEXT,case_id TEXT,fact_id TEXT,fact_ordinal INTEGER,status TEXT,fact_text TEXT,is_protected INTEGER,is_retained INTEGER,image_asset_ids_json TEXT,PRIMARY KEY(condition_id,case_id,fact_id),FOREIGN KEY(condition_id,case_id) REFERENCES llm_case_fact_sets(condition_id,case_id));
 CREATE TABLE IF NOT EXISTS llm_prompts(prompt_version TEXT PRIMARY KEY,system_prompt TEXT NOT NULL,turn_instructions_json TEXT NOT NULL,prompt_question_words INTEGER,hard_cap_words INTEGER,word_count_rule TEXT NOT NULL,overflow_policy TEXT NOT NULL,system_prompt_sha256 TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS llm_provider_errors(run_id INTEGER REFERENCES llm_runs, failed_at_unix REAL, error TEXT, PRIMARY KEY(run_id,failed_at_unix));
-CREATE TABLE IF NOT EXISTS llm_runs(run_id INTEGER PRIMARY KEY,case_id TEXT NOT NULL,patient_prompt_version TEXT NOT NULL,doctor_model TEXT NOT NULL,replicate INTEGER NOT NULL CHECK(replicate BETWEEN 1 AND 3),doctor_reasoning_effort TEXT NOT NULL,temperature_target REAL NOT NULL,temperature_sent REAL, fact_pack_sha256 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', error TEXT, diagnosis TEXT, confidence INTEGER CHECK(confidence BETWEEN 1 AND 7), confidence_scale TEXT, judge_verdict TEXT,started_at_unix REAL,finished_at_unix REAL,doctor_prompt_version TEXT NOT NULL REFERENCES llm_prompts(prompt_version),doctor_prompt_question_words INTEGER,doctor_max_question_words INTEGER,condition_id TEXT NOT NULL REFERENCES llm_conditions,original_fact_pack_sha256 TEXT NOT NULL, UNIQUE(case_id,doctor_model,replicate,doctor_prompt_version,condition_id));
+CREATE TABLE IF NOT EXISTS llm_runs(run_id INTEGER PRIMARY KEY,case_id TEXT NOT NULL,patient_prompt_version TEXT NOT NULL,doctor_model TEXT NOT NULL,replicate INTEGER NOT NULL CHECK(replicate = 1),doctor_reasoning_effort TEXT NOT NULL,temperature_target REAL NOT NULL,temperature_sent REAL, fact_pack_sha256 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', error TEXT, diagnosis TEXT, confidence INTEGER CHECK(confidence BETWEEN 1 AND 7), confidence_scale TEXT, judge_verdict TEXT,started_at_unix REAL,finished_at_unix REAL,doctor_prompt_version TEXT NOT NULL REFERENCES llm_prompts(prompt_version),doctor_prompt_question_words INTEGER,doctor_max_question_words INTEGER,condition_id TEXT NOT NULL REFERENCES llm_conditions,original_fact_pack_sha256 TEXT NOT NULL, UNIQUE(case_id,doctor_model,replicate,doctor_prompt_version,condition_id));
 CREATE TABLE IF NOT EXISTS llm_case_links(run_id INTEGER REFERENCES llm_runs,case_attempt_id TEXT REFERENCES case_attempts,PRIMARY KEY(run_id,case_attempt_id));
 CREATE TABLE IF NOT EXISTS llm_calls(run_id INTEGER REFERENCES llm_runs,sequence INTEGER,role TEXT NOT NULL,model TEXT NOT NULL,request_sha256 TEXT NOT NULL,response_json TEXT NOT NULL,started_at_unix REAL,finished_at_unix REAL,PRIMARY KEY(run_id,sequence));
 CREATE TABLE IF NOT EXISTS llm_rounds(run_id INTEGER REFERENCES llm_runs,round_number INTEGER,doctor_question TEXT NOT NULL,patient_answer TEXT NOT NULL,fact_ids_json TEXT NOT NULL,released_image_ids_json TEXT NOT NULL,PRIMARY KEY(run_id,round_number));
@@ -236,6 +236,8 @@ db.exec("begin immediate");
 try {
   meta("human_export_sha256", inputHash);
   meta("benchmark_method", BON_VERSION);
+  meta("replicates_per_case_model", "1");
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM llm_runs WHERE replicate<>1").get().n,0,"Output contains runs from a different replicate design; use a fresh database");
   meta("best_of_n", String(BON_N));
   meta("bon_selection_policy", "Five independent doctor completions per question; malformed candidates excluded, same-model selector scores valid truncated questions in the observed interview context only, without preference for open-ended or closed-ended questions; largest integer score wins, ties use first sample. All candidate and selector calls retained; final diagnosis is single-sample.");
   meta("condition_id", conditionId);
@@ -355,7 +357,7 @@ try {
   meta("patient_and_judge_max_output_tokens", String(cfg.maxTokens));
   meta(
     "design",
-    "Three independent interviews per distinct case and doctor model. Select the historical patient prompt from the main analysis first, then the main study, then the latest attempt. Only link interviews with matching historical prompts. Invalid outputs count as attempts and are recorded.",
+    "One interview per distinct case and doctor model. Select the historical patient prompt from the main analysis first, then the main study, then the latest attempt. Only link interviews with matching historical prompts. Invalid outputs count as attempts and are recorded.",
   );
   const rows = db
     .prepare(
@@ -1005,7 +1007,7 @@ try {
       db
         .prepare(
           `select count(*) n from (
-      select case_id,doctor_model from llm_runs group by 1,2 having count(distinct replicate)<>3
+      select case_id,doctor_model from llm_runs group by 1,2 having count(*)<>1 or min(replicate)<>1
     )`,
         )
         .get().n,
