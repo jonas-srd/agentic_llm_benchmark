@@ -752,6 +752,14 @@ async function doRun(r) {
     }
   }
 }
+// A retry cohort can opt into independent retries by exposing an updatable
+// view that archives and requeues the rejected response for a single run.
+const requeueInvalid =
+  useIcd && mode === "run" &&
+  db.prepare("select 1 from sqlite_schema where type='view' and name='icd_parallel_invalid_retries'").get()
+    ? db.prepare("delete from icd_parallel_invalid_retries where run_id=?")
+    : null;
+
 async function worker(singleInterview = false) {
   while (!accountError) {
     if (seconds() < networkResumeAt) {
@@ -822,6 +830,7 @@ async function worker(singleInterview = false) {
     if (!changed.changes) continue;
     picked.add(row.doctor_model);
     await doRun(row);
+    if (requeueInvalid && !accountError) requeueInvalid.run(row.run_id);
     if (singleInterview) return;
   }
 }
@@ -866,7 +875,7 @@ try {
     }
   }
   if (!["verify", "prepare"].includes(mode)) {
-    if (useIcd && mode !== "pilot") await worker(true);
+    if (useIcd && mode !== "pilot" && !requeueInvalid) await worker(true);
     await Promise.all(
       Array.from(
         { length: mode === "pilot" ? models.length : concurrency },
