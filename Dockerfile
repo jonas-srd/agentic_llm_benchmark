@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS build
+FROM node:24-bookworm-slim
 WORKDIR /workspace
 COPY package.json package-lock.json tsconfig.json ./
 COPY apps/backend/package.json apps/backend/package.json
@@ -7,17 +7,8 @@ COPY packages/shared/package.json packages/shared/package.json
 RUN npm ci
 COPY packages/shared packages/shared
 COPY apps/backend apps/backend
-RUN npm run build --workspace @clinical/shared && npm run build --workspace @clinical/backend
-RUN npm prune --omit=dev
-
-FROM node:24-bookworm-slim AS runtime
-ENV NODE_ENV=production APP_ENV=production HOST=::
-WORKDIR /workspace
-COPY --from=build --chown=node:node /workspace/node_modules ./node_modules
-COPY --from=build --chown=node:node /workspace/package.json ./package.json
-COPY --from=build --chown=node:node /workspace/packages/shared ./packages/shared
-COPY --from=build --chown=node:node /workspace/apps/backend/package.json ./apps/backend/package.json
-COPY --from=build --chown=node:node /workspace/apps/backend/dist ./apps/backend/dist
-USER node
-EXPOSE 8000
-CMD ["node","apps/backend/dist/apps/backend/src/index.js"]
+COPY scripts scripts
+RUN npm run build --workspace @clinical/shared && node --check scripts/doctor-benchmark-bon.mjs && node --check scripts/railway-bon-entry.mjs
+RUN mkdir -p /workspace/data && ln -s /data/clinical-300 /workspace/data/clinical-300
+ENV APP_ENV=development DOCTOR_BENCHMARK_CONCURRENCY=8 BENCHMARK_MODE=idle
+CMD ["node","scripts/railway-bon-entry.mjs"]
