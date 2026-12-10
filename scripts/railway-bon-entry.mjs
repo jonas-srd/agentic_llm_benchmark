@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 
 const input = "/data/input.sqlite";
-const output = "/data/best-of-5.sqlite";
+const output = "/data/best-of-5-single-replicate.sqlite";
 const pool = "/data/clinical-300/study.json";
 const media = "/data/clinical-300/media";
 const mode = process.env.BENCHMARK_MODE || "idle";
@@ -34,7 +34,7 @@ if (mode === "idle") {
     if (cases === 0) throw new Error("Empty input case set");
     const expected=process.env.BENCHMARK_EXPECTED_CASES;
     if (!expected || Number(expected)!==cases) throw new Error("Confirm BENCHMARK_EXPECTED_CASES matches original benchmark before running");
-    console.log(JSON.stringify({experiment:"best-of-5",mode,cases,models,planned:cases*models.length*3}));
+    console.log(JSON.stringify({experiment:"best-of-5",mode,cases,models,planned:cases*models.length}));
   } finally {db.close();}
   const env = {...process.env, APP_ENV:"development", DATABASE_URL:"sqlite:////data/input.sqlite",
     ADMIN_API_KEY:randomBytes(32).toString("hex"), SESSION_SECRET:randomBytes(32).toString("hex"),
