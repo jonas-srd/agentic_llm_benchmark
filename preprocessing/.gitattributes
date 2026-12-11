@@ -1,0 +1,5 @@
+# Keep provenance hashes and prompt bytes stable across Windows/Linux checkouts.
+* text eol=lf
+# Preserve intentional whitespace in the original prompt and archived scraper.
+prompts/*.txt whitespace=-blank-at-eol
+upstream/NEJM_scraper.py whitespace=-blank-at-eol

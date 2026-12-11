@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/AI-in-Management/multiagent-medical-diagnosis-system",
+  "commit": "b30b35ce56bd0fae3f0d3818e7064025a497532a",
+  "source_sha256": {
+    "diagnosis_experiment/notebook/Data_Processing.ipynb": "39a893aa9440502c044bd6375eb34d6744c0ded800ef85f3fd99a2d2264ecb2d",
+    "LICENSE": "365d13c29938e0fcc193ded8afa5a48be9ed3f9ab3d62a74e4a36253333ea55b",
+    "diagnosis_experiment/NEJM_scraper.py": "6b46df098f7f05b3a6189ab6abfd19dd75ca30a9d8f8460846ed51cd56ad5bc7",
+    "diagnosis_experiment/utils.py": "f94a842091fca10a22a8452b567f3194c7c98e20c542986d86bf1fd5ef0f9b72"
+  },
+  "notebook_changes": "Removed outputs, execution counts, and metadata. Cell source text is unchanged.",
+  "runtime": "DeepInfra str-output template and parameters ported from utils.py; no upstream runtime dependency."
+}

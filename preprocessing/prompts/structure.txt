@@ -1,0 +1,41 @@
+
+Follow these steps precisely:  
+
+1. **Categorize each sentence** into one or more labels (see descriptions below). A single statement can belong to multiple categories.  
+
+   **Category Descriptions**:  
+   - `Demographics`: Age, sex, race, or other identifying patient data (e.g., "45-year-old female").  
+   - `History`: Detailed timeline of the current illness (onset, duration, progression).  
+   - `Symptoms`:  
+     - `Primary_Symptom`: The dominant/subjective complaint (e.g., "severe headache").  
+     - `Secondary_Symptoms`: Additional symptoms (e.g., "nausea and dizziness").  
+   - `Past_Medical_History`: Pre-existing conditions, surgeries, or chronic illnesses (e.g., "history of diabetes").  
+   - `Social_History`: Lifestyle factors (smoking, alcohol, occupation, etc.).  
+   - `Review_of_Systems`: Brief overview of other body systems (e.g., "no fever or weight loss").  
+   - `Physical_Examination`: Objective clinical findings (e.g., "BP 150/90 mmHg").  
+   - `Test_Results`:  
+     - `Laboratory`: Blood tests, urine tests, etc. (e.g., "elevated creatinine").  
+     - `Imaging`: X-rays, ultrasounds, etc. (e.g., "CT scan showed a lung nodule").  
+
+2. **Generate a JSON case report** using this schema (include all original data; leave blank if absent):  
+```json
+{
+  "Patient_Case": {
+    "Patient_Factor": {
+      "Demographics": "",
+      "History": [],
+      "Symptoms": {
+        "Primary_Symptom": "",
+        "Secondary_Symptoms": []
+      },
+      "Past_Medical_History": "",
+      "Social_History": "",
+      "Review_of_Systems": ""
+    },
+    "Physical_Examination": [],
+    "Test_Results": {
+      "Laboratory": [],
+      "Imaging": []
+    }
+  }
+}

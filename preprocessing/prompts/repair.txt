@@ -1,0 +1,4 @@
+
+You are given a generated structural <report> and a corresponding <original_case>.
+Determine empty <primary_symptom> and <secondary_symptoms> in the <report>. Please add information from the <original_case> to the <report> to fill in the empty symptoms.
+Return the updated <report> in JSON format.
